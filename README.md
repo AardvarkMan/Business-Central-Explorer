@@ -45,12 +45,63 @@ standalone navigation item, keeping each reference search scoped to the object
 being investigated.
 | **Documentation** | Preview and export a portable Markdown reference with object definitions, package inventory, relationship narratives, field lineage, indexed event references, diagnostics, and analysis limitations. |
 
+The Integration Events catalog displays 25 events per page. Use its filters
+and **Previous events** / **Next events** controls to browse the full catalog.
+Expand **Load call sites and subscribers** on an event to request its indexed
+references; each expansion displays up to 500 references.
+
 Object detail and where-used drill-downs include **Back** actions that restore
 the previous rendered view, including its filters, diagram state, and scroll
 position. **View Source** opens workspace files in an editor tab. When a
 dependency package contains an included `.al` source file, it opens in a
 read-only virtual `.al` editor document. Symbol-only package objects do not
 have source code to open.
+
+### Integration Event Timeline from the cursor
+
+In an AL source editor, place the cursor inside a procedure or trigger, then
+choose one of two independent actions from the editor context menu or Command
+Palette:
+
+- **Business Central Explorer: Generate Event Timeline** opens only the graphical
+  timeline beside the source.
+- **Business Central Explorer: Generate Event Documentation** opens only the
+  Markdown event documentation, which can be saved normally.
+
+Both actions trace from the selected source location. Generating the timeline
+does not automatically create a Markdown document.
+
+The diagram uses different colors for Integration Events, Business Events and
+External Business Events. Select a node to inspect its
+documentation, parameters and path labels. **Go to event call** opens the source
+at the line that raises the selected event, including read-only source from
+dependency packages. **Previous entries** / **Next
+entries** browse 25 nodes at a time. Dotted connectors represent display order,
+not guaranteed runtime execution order. **Coverage and ordering limitations**
+is collapsed by default; expand it to read the coverage warnings.
+Workspace AL files, BC Explorer dependency-source documents, and readable
+AL/`.dal` virtual source editors are supported. Virtual source is matched to
+the analyzed package; ambiguous package identities are reported. If focus is
+in the explorer, the command uses the most recently selected open AL editor.
+
+The trace starts at the selected line and column, follows the remaining
+procedure and resolvable local or typed-object calls, and documents
+`IntegrationEvent`, `BusinessEvent` and `ExternalBusinessEvent` publisher calls.
+It is designed to help locate extension points within a complex process.
+Stock calls such as `SetFilter`, `Validate` and `OnValidate` do not appear as
+timeline nodes. Genuine unresolved custom calls remain in the coverage
+warnings, so gaps in a process are not mistaken for a complete trace. It includes
+available publisher comments, declarations, parameters and attribute arguments.
+Open AL buffers are read without requiring a save.
+
+This is a **static possible-path timeline**, not a runtime debugger recording.
+Branches and loops are labeled as conditional/alternative/repeated. Available
+integration-event subscriber source is followed, but subscriber execution
+order and bindings are not guaranteed. Missing source, ambiguous overloads,
+dynamic custom calls and recursion are documented as coverage warnings rather
+than event nodes. External event delivery order is not inferred. Implicit
+table/page triggers, runtime errors and subscriber changes can alter the events
+that actually fire. The trace is bounded to avoid unbounded recursion or output.
 
 ### Generate a project reference
 
@@ -295,17 +346,39 @@ flowchart LR
 | `src/extension.ts` | Registers commands and the Activity Bar view; discovers workspace inputs, reports progress, watches for changes, and opens source locations/documents. |
 | `src/alParser.ts` | Parses AL object declarations and extracts supported properties, fields, page layout groups, procedures, and integration-event declarations. |
 | `src/analyzer.ts` | Reads `.app` archives and symbol metadata, deduplicates objects, checks declared dependencies, builds relationships, and indexes where-used references. |
+| `src/analysisIndex.ts` | Stores relationship and usage records in SQLite and serves explorer queries. |
+| `src/packageCache.ts`, `src/sharedIndex.ts` | Cache parsed packages and reusable package-to-package indexes across workspaces. |
+| `src/eventTimeline.ts` | Traces possible event publisher paths from an AL cursor location and generates timeline documentation. |
+| `src/eventTimelineView.ts` | Renders a paged SVG timeline with event documentation and ordering labels. |
 | `src/model.ts` | Defines the shared TypeScript types for objects, fields, relationships, usages, packages, diagnostics, and progress phases. |
 | `src/webview.ts` | Builds the CSP-protected HTML explorer, navigation, diagrams, filters, details, and source actions. |
 | `src/test/` | Contains analyzer and generated-webview regression tests. |
 
 The extension watches AL source files, `app.json`, and `.alpackages/*.app`
-files. A change schedules a fresh analysis; the explorer does not maintain a
-separate database.
+files. A change schedules a fresh analysis. The original `.app` files remain
+in place; parsed package data is cached by content in VS Code's global
+extension storage, along with package-to-package relationship and where-used
+indexes. Workspaces with the same package set can reuse those indexes.
+References involving project objects are stored in the workspace-specific
+index, outside the project folder. Package indexes also account for workspace
+page definitions when those can change package reference resolution.
+
+The workspace index is rebuilt atomically on refresh, including when a package
+is added, changed, or removed. Both caches are local to the extension host,
+disposable, and not synchronized. Old package versions and package-set indexes
+remain in global storage; to reclaim their disk space, close VS Code and remove
+the extension's global storage directory. Relationship and where-used records
+are loaded for the current view instead of sent with the entire analysis.
+Object metadata and available source text remain in memory.
+
+SQLite uses a native Node-API binding. An installable VSIX must be packaged
+for the operating system and architecture of the extension host, including
+remote extension hosts; do not distribute a VSIX built on one platform as a
+universal package.
 
 ## Development and testing
 
-Requirements: Node.js with npm, plus VS Code for running the Extension
+Requirements: Node.js 22 or later with npm, plus VS Code for running the Extension
 Development Host.
 
 ```sh
@@ -318,7 +391,9 @@ npm test
 - `npm test` compiles the project and runs the Node.js test files in
   `out/test/`.
 - `npm run watch` runs the TypeScript compiler in watch mode.
-- `npx --yes @vscode/vsce package` compiles and packages an installable VSIX.
+- `npx --yes @vscode/vsce package --target win32-x64` compiles and packages a
+  Windows x64 VSIX. Install dependencies and package separately on each target
+  platform and architecture.
 
 The tests cover AL parsing, relationship and where-used analysis, package
 discovery and metadata, and the generated webview's expected markup and

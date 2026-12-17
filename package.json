@@ -2,7 +2,7 @@
   "name": "business-central-explorer",
   "displayName": "Business Central Explorer",
   "description": "Explore Business Central AL dependencies, objects, and integration events.",
-  "version": "0.2.17",
+  "version": "0.2.22",
   "publisher": "aardvarklabs",
   "icon": "resources/extension-list-icon.png",
   "repository": {
@@ -62,6 +62,14 @@
         "title": "Business Central Explorer: Integration Events"
       },
       {
+        "command": "businessCentralExplorer.eventTimeline",
+        "title": "Business Central Explorer: Generate Event Timeline"
+      },
+      {
+        "command": "businessCentralExplorer.eventDocumentation",
+        "title": "Business Central Explorer: Generate Event Documentation"
+      },
+      {
         "command": "businessCentralExplorer.refresh",
         "title": "Business Central Explorer: Refresh Analysis"
       }
@@ -84,6 +92,18 @@
       ]
     },
     "menus": {
+      "editor/context": [
+        {
+          "command": "businessCentralExplorer.eventTimeline",
+          "when": "editorLangId == al || resourceExtname == .al || resourceExtname == .dal",
+          "group": "navigation"
+        },
+        {
+          "command": "businessCentralExplorer.eventDocumentation",
+          "when": "editorLangId == al || resourceExtname == .al || resourceExtname == .dal",
+          "group": "navigation"
+        }
+      ],
       "view/title": [
         {
           "command": "businessCentralExplorer.refresh",
@@ -105,11 +125,18 @@
     "vscode:prepublish": "npm run compile"
   },
   "dependencies": {
-    "jszip": "^3.10.1"
+    "jszip": "^3.10.1",
+    "sqlite3": "^5.1.7"
   },
   "devDependencies": {
     "@types/node": "^22.10.0",
     "@types/vscode": "^1.85.0",
     "typescript": "^5.7.2"
+  },
+  "overrides": {
+    "sqlite3": {
+      "node-gyp": "^12.2.0"
+    },
+    "tar": "^8.1.9"
   }
 }

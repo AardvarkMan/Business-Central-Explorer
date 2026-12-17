@@ -57,6 +57,8 @@ export function parseAlFile(input: SourceInput, metadata: PackageMetadata): Obje
     const controlGroups = readPageControlGroups(sourceText);
     const procedures = readProcedureNames(sourceText);
     const eventLocations = readIntegrationEvents(sourceText, line);
+    const externalEvents = readIntegrationEvents(sourceText, line, "ExternalBusinessEvent");
+    const businessEvents = readIntegrationEvents(sourceText, line, "BusinessEvent");
     const key = `${metadata.id ?? metadata.name}:${kind}:${id}`;
 
     objects.push({
@@ -84,6 +86,10 @@ export function parseAlFile(input: SourceInput, metadata: PackageMetadata): Obje
         eventLocations.map((event) => [event.name, event.line]),
       ),
       integrationEventDetails: eventLocations,
+      externalBusinessEvents: externalEvents.map((event) => event.name),
+      externalBusinessEventDetails: externalEvents,
+      businessEvents: businessEvents.map((event) => event.name),
+      businessEventDetails: businessEvents,
       properties,
       sourceText,
     });
@@ -177,15 +183,25 @@ function readProcedureNames(sourceText: string): string[] {
 function readIntegrationEvents(
   sourceText: string,
   objectLine: number,
+  attribute = "IntegrationEvent",
 ): NonNullable<ObjectInfo["integrationEventDetails"]> {
   const events: NonNullable<ObjectInfo["integrationEventDetails"]> = [];
-  const pattern =
-    /\[\s*IntegrationEvent(?:\s*\(([^)]*)\))?\s*\]\s*(?:(?:local|internal|protected)\s+)?procedure\s+("(?:[^"]|"")*"|[\w]+)/gi;
+  const pattern = new RegExp(String.raw`\[\s*${attribute}\b`, "gi");
   const code = maskComments(sourceText);
   for (const match of code.matchAll(pattern)) {
-    const procedureKeyword = /(?:(?:local|internal|protected)\s+)?procedure\b/i.exec(match[0]);
-    const procedureStart = (match.index ?? 0) + (procedureKeyword?.index ?? 0);
-    const signatureStart = (match.index ?? 0) + match[0].length;
+    let attributeEnd = (match.index ?? 0) + match[0].length;
+    while (/\s/.test(code[attributeEnd] ?? "")) attributeEnd++;
+    let attributeArguments = "";
+    if (code[attributeEnd] === "(") {
+      const close = findMatchingParenthesis(code, attributeEnd);
+      if (close < 0) continue;
+      attributeArguments = sourceText.slice(attributeEnd + 1, close);
+      attributeEnd = close + 1;
+    }
+    const declaration = /^\s*\]\s*(?:\[[^\]]*\]\s*)*((?:(?:local|internal|protected)\s+)?procedure\s+("(?:[^"]|"")*"|[\w]+))/i.exec(code.slice(attributeEnd));
+    if (!declaration) continue;
+    const procedureStart = attributeEnd + declaration[0].indexOf(declaration[1]);
+    const signatureStart = attributeEnd + declaration[0].length;
     const signatureOpen = /^\s*\(/.exec(sourceText.slice(signatureStart));
     const openParen = signatureOpen
       ? signatureStart + signatureOpen[0].lastIndexOf("(")
@@ -194,9 +210,9 @@ function readIntegrationEvents(
     const signature = signatureEnd >= 0 ? sourceText.slice(openParen + 1, signatureEnd) : "";
     const procedureEnd = signatureEnd >= 0
       ? signatureEnd + 1
-      : signatureStart + match[0].length - match[0].lastIndexOf("procedure");
+      : signatureStart;
     events.push({
-      name: unquote(match[2]),
+      name: unquote(declaration[2]),
       line: objectLine + countLines(sourceText, procedureStart) - 1,
       definition: sourceText.slice(procedureStart, procedureEnd).replace(/\s+/g, " ").trim(),
       comment: readPrecedingComments(sourceText, match.index ?? 0),
@@ -210,8 +226,8 @@ function readIntegrationEvents(
             }]
           : [];
       }),
-      attributeArguments: match[1]
-        ? splitAlArguments(match[1]).map((argument) => unquote(argument.trim()))
+      attributeArguments: attributeArguments
+        ? splitAlArguments(attributeArguments).map((argument) => unquote(argument.trim()))
         : [],
     });
   }

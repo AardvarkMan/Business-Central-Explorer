@@ -28,6 +28,25 @@ export interface AnalysisProgress {
 
 export type AnalysisProgressReporter = (progress: AnalysisProgress) => void;
 
+export interface AnalysisIndexWriter {
+  readonly skipPackagePairs?: boolean;
+  setObjects(objects: ObjectInfo[]): Promise<void>;
+  addRelationship(relationship: RelationshipInfo): void;
+  addUsage(usage: UsageInfo): void;
+  flush(): Promise<void>;
+}
+
+export interface PackageCache {
+  read(packagePath: string, parse: (bytes: Buffer) => Promise<ParsedPackage>): Promise<ParsedPackage>;
+}
+
+export class PackageCacheError extends Error {}
+
+export interface ParsedPackage {
+  metadata: PackageMetadata;
+  objects: ObjectInfo[];
+}
+
 const supportedKinds = new Set<ObjectKind>([
   "table",
   "tableextension",
@@ -50,6 +69,8 @@ export async function analyzeFiles(
   packagePaths: string[],
   workspacePackages: PackageMetadata[],
   reportProgress?: AnalysisProgressReporter,
+  index?: AnalysisIndexWriter,
+  packageCache?: PackageCache,
 ): Promise<Analysis> {
   reportProgress?.({ message: "Reading dependency packages", phase: "packages", completed: 0, total: packagePaths.length });
   const objects = sourceInputs.flatMap((input) => {
@@ -73,7 +94,9 @@ export async function analyzeFiles(
       total: packagePaths.length,
     });
     try {
-      const parsed = await readAppPackage(packagePath);
+      const parsed = packageCache
+        ? await packageCache.read(packagePath, (bytes) => readAppPackage(packagePath, bytes))
+        : await readAppPackage(packagePath);
       objects.push(...parsed.objects);
       packages.push({
         ...parsed.metadata,
@@ -88,6 +111,7 @@ export async function analyzeFiles(
         });
       }
     } catch (error) {
+      if (error instanceof PackageCacheError) throw error;
       diagnostics.push({
         severity: "error",
         sourcePath: packagePath,
@@ -144,10 +168,11 @@ export async function analyzeFiles(
     }
   }
 
+  await index?.setObjects(uniqueObjects);
   reportProgress?.({ message: "Mapping object relationships", phase: "relationships", completed: 0, total: uniqueObjects.length });
-  const relationships = await buildRelationships(uniqueObjects, reportProgress);
+  const relationships = await buildRelationships(uniqueObjects, reportProgress, index);
   reportProgress?.({ message: "Indexing where-used references", phase: "usages", completed: 0, total: uniqueObjects.length });
-  const usages = await buildUsages(uniqueObjects, reportProgress);
+  const usages = await buildUsages(uniqueObjects, reportProgress, index);
   return {
     objects: uniqueObjects,
     relationships,
@@ -214,8 +239,9 @@ export function parseAppManifest(
 
 async function readAppPackage(
   packagePath: string,
-): Promise<{ metadata: PackageMetadata; objects: ObjectInfo[] }> {
-  const bytes = await fs.readFile(packagePath);
+  contents?: Buffer,
+): Promise<ParsedPackage> {
+  const bytes = contents ?? await fs.readFile(packagePath);
   const archive = await JSZip.loadAsync(bytes, { checkCRC32: true });
   const entries = Object.values(archive.files).filter((entry) => !entry.dir);
   const manifest = entries.find((entry) =>
@@ -362,6 +388,8 @@ function parseSymbolReference(
         integrationEventLines: Object.fromEntries(
           members.integrationEvents.map((event) => [event, 1]),
         ),
+        externalBusinessEvents: members.externalBusinessEvents,
+        businessEvents: members.businessEvents,
         properties: readSymbolProperties(record),
         sourceText: "",
       });
@@ -530,14 +558,16 @@ function readSymbolDataItems(record: Record<string, unknown>): string[] {
 
 function readSymbolMembers(
   record: Record<string, unknown>,
-): { procedures: string[]; integrationEvents: string[] } {
+): { procedures: string[]; integrationEvents: string[]; externalBusinessEvents: string[]; businessEvents: string[] } {
   const members = propertyValue(record, ["Methods", "Procedures", "Members"]);
   if (!Array.isArray(members)) {
-    return { procedures: [], integrationEvents: [] };
+    return { procedures: [], integrationEvents: [], externalBusinessEvents: [], businessEvents: [] };
   }
 
   const procedures: string[] = [];
   const integrationEvents: string[] = [];
+  const externalBusinessEvents: string[] = [];
+  const businessEvents: string[] = [];
   for (const member of members) {
     if (!member || typeof member !== "object" || Array.isArray(member)) {
       continue;
@@ -564,8 +594,23 @@ function readSymbolMembers(
     ) {
       integrationEvents.push(name);
     }
+    if (
+      stringProperty(method, ["Kind", "Type", "AttributeType"])?.toLowerCase() === "externalbusinessevent" ||
+      propertyValue(method, ["IsExternalBusinessEvent"]) === true ||
+      (Array.isArray(attributes) && attributes.some((attribute) =>
+        (typeof attribute === "string" ? attribute : JSON.stringify(attribute)).toLowerCase().includes("externalbusinessevent")))
+    ) externalBusinessEvents.push(name);
+    if (
+      stringProperty(method, ["Kind", "Type", "AttributeType"])?.toLowerCase() === "businessevent" ||
+      propertyValue(method, ["IsBusinessEvent"]) === true ||
+      (Array.isArray(attributes) && attributes.some((attribute) => {
+        if (typeof attribute === "string") return attribute.toLowerCase() === "businessevent";
+        return !!attribute && typeof attribute === "object" &&
+          stringProperty(attribute as Record<string, unknown>, ["Name", "Kind", "Type"])?.toLowerCase() === "businessevent";
+      }))
+    ) businessEvents.push(name);
   }
-  return { procedures, integrationEvents };
+  return { procedures, integrationEvents, externalBusinessEvents, businessEvents };
 }
 
 function normalizeKind(value: string | undefined): ObjectKind | undefined {
@@ -649,6 +694,7 @@ function deduplicateObjects(objects: ObjectInfo[]): ObjectInfo[] {
 async function buildRelationships(
   objects: ObjectInfo[],
   reportProgress?: AnalysisProgressReporter,
+  indexWriter?: AnalysisIndexWriter,
 ): Promise<RelationshipInfo[]> {
   const targets = new Map<string, ObjectInfo[]>();
   for (const object of objects) {
@@ -673,15 +719,20 @@ async function buildRelationships(
       if (source.key === target.key || target.kind !== targetKind) {
         continue;
       }
+      if (indexWriter?.skipPackagePairs && source.sourceType === "package" && target.sourceType === "package") {
+        continue;
+      }
       const key = `${source.key}\u0000${target.key}\u0000${type}`;
       const previous = relations.get(key);
-      relations.set(key, {
+      const relationship = {
         sourceKey: source.key,
         targetKey: target.key,
         type,
         conditional: conditional || previous?.conditional || false,
         sourceLine: sourceLine ?? previous?.sourceLine,
-      });
+      };
+      if (indexWriter) indexWriter.addRelationship(relationship);
+      else relations.set(key, relationship);
     }
   };
 
@@ -720,6 +771,7 @@ async function buildRelationships(
     for (const match of object.sourceText.matchAll(recordReferences)) {
       add(object, unquote(match[1] ?? match[2]), "uses");
     }
+    await indexWriter?.flush();
     if ((index + 1) % 100 === 0 || index === objects.length - 1) {
       reportProgress?.({
         message: "Mapping object relationships",
@@ -850,6 +902,7 @@ function findNextTopLevelElse(value: string, start: number): number {
 async function buildUsages(
   objects: ObjectInfo[],
   reportProgress?: AnalysisProgressReporter,
+  indexWriter?: AnalysisIndexWriter,
 ): Promise<UsageInfo[]> {
   const usages = new Map<string, UsageInfo>();
   const symbolsByName = new Map<
@@ -886,6 +939,10 @@ async function buildUsages(
     }
   }
 
+  const workspaceSymbolsByName = indexWriter?.skipPackagePairs
+    ? new Map([...symbolsByName].map(([name, symbols]) =>
+        [name, symbols.filter((symbol) => symbol.object.sourceType === "workspace")]))
+    : undefined;
   const tokenPattern = /"(?:[^"]|"")*"|'(?:[^']|'')*'|[A-Za-z_][\w]*/g;
   for (const [index, reference] of objects.entries()) {
     if (!reference.sourceText) {
@@ -939,8 +996,11 @@ async function buildUsages(
     let lineStart = 0;
     let nextNewline = searchableSource.indexOf("\n");
     for (const match of searchableSource.matchAll(tokenPattern)) {
-      const targets = symbolsByName.get(normalizeName(match[0]));
-      if (!targets) {
+      const targetIndex = indexWriter?.skipPackagePairs && reference.sourceType === "package"
+        ? workspaceSymbolsByName!
+        : symbolsByName;
+      const targets = targetIndex.get(normalizeName(match[0]));
+      if (!targets?.length) {
         continue;
       }
       const offset = match.index ?? 0;
@@ -993,12 +1053,14 @@ async function buildUsages(
           line: reference.line + localLine - 1,
           excerpt: lines[localLine - 1]?.trim().slice(0, 140) ?? match[0],
         };
-        usages.set(
+        if (indexWriter) indexWriter.addUsage(usage);
+        else usages.set(
           `${usage.symbolKey}\u0000${usage.objectKey}\u0000${usage.member ?? ""}\u0000${usage.line}`,
           usage,
         );
       }
     }
+    await indexWriter?.flush();
     if ((index + 1) % 100 === 0 || index === objects.length - 1) {
       reportProgress?.({
         message: "Indexing where-used references",
@@ -1084,7 +1146,7 @@ function readRecordVariables(sourceText: string): Map<string, Set<string>> {
   return variables;
 }
 
-function normalizeName(value: string): string {
+export function normalizeName(value: string): string {
   const trimmed = value.trim();
   if (
     (trimmed.startsWith('"') && trimmed.endsWith('"')) ||

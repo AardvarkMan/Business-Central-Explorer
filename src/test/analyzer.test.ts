@@ -7,12 +7,50 @@ import JSZip from "jszip";
 import { analyzeFiles, discoverAppPackages, parseAppManifest } from "../analyzer";
 import { parseAlFile } from "../alParser";
 import { PackageMetadata, SourceInput } from "../model";
+import { createEventTimeline } from "../eventTimeline";
 
 const manifest: PackageMetadata = {
   name: "Current Extension",
   id: "11111111-1111-1111-1111-111111111111",
   path: "C:\\workspace\\app.json",
 };
+
+test("timeline recognizes external business event publishers in symbol-only dependencies", async () => {
+  const directory = await fs.mkdtemp(path.join(os.tmpdir(), "bc-external-event-"));
+  const packagePath = path.join(directory, "events.app");
+  try {
+    const zip = new JSZip();
+    zip.file("SymbolReference.json", JSON.stringify({
+      AppId: "events", Name: "Events",
+      Codeunits: [{
+        Id: 100, Name: "EventPublisher",
+        Methods: [
+          { Name: "OnPosted", Attributes: [{ Name: "ExternalBusinessEvent" }] },
+          { Name: "OnBusiness", Attributes: [{ Name: "BusinessEvent" }] },
+        ],
+      }],
+    }));
+    await fs.writeFile(packagePath, await zip.generateAsync({ type: "nodebuffer" }));
+    const input: SourceInput = {
+      path: "caller.al", content: [
+        "codeunit 1 Caller {",
+        "var Publisher: Codeunit EventPublisher;",
+        "procedure Start() begin Publisher.OnPosted(); Publisher.OnBusiness(); end;",
+        "}",
+      ].join("\n"),
+      sourceType: "workspace", packageName: manifest.name,
+    };
+    const analysis = await analyzeFiles([input], [packagePath], [manifest]);
+    const timeline = createEventTimeline(analysis.objects, input.path, 3);
+    assert.equal(timeline.entries[0].kind, "External Business Event");
+    assert.equal(timeline.entries[0].name, "OnPosted");
+    assert.equal(timeline.entries[0].detail, undefined);
+    assert.equal(timeline.entries[1].kind, "Business Event");
+    assert.equal(timeline.entries[1].name, "OnBusiness");
+  } finally {
+    await fs.rm(directory, { recursive: true, force: true });
+  }
+});
 
 const source = [
   "// table 50099 Commented Object { }",

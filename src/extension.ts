@@ -10,11 +10,18 @@ import {
 import {
   Analysis,
   DiagnosticInfo,
+  ObjectInfo,
   PackageMetadata,
   SourceInput,
 } from "./model";
 import { createExplorerHtml, ExplorerProgress, ExplorerView } from "./webview";
 import { createDocumentationMarkdown, DocumentationScope } from "./documentation";
+import { AnalysisIndex } from "./analysisIndex";
+import { GlobalPackageCache } from "./packageCache";
+import { SharedAnalysisIndex } from "./sharedIndex";
+import { parseAlFile } from "./alParser";
+import { bindTimelineSource, createEventTimeline, createEventTimelineMarkdown, isTimelineSource } from "./eventTimeline";
+import { createEventTimelineHtml } from "./eventTimelineView";
 
 const viewCommands: Array<{ id: string; label: string; view: ExplorerView; icon: string }> = [
   { id: "overview", label: "Overview", view: "overview", icon: "home" },
@@ -62,6 +69,12 @@ class ExplorerTreeProvider implements vscode.TreeDataProvider<ExplorerTreeItem> 
 class ExplorerTreeItem extends vscode.TreeItem {}
 
 let analysis: Analysis | undefined;
+let workspaceIndex: AnalysisIndex | undefined;
+let analysisIndex: SharedAnalysisIndex | undefined;
+let packageCache: GlobalPackageCache | undefined;
+let indexCounts = { relationships: 0, usages: 0 };
+let storagePath: string | undefined;
+let globalStoragePath: string;
 let currentPanel: vscode.WebviewPanel | undefined;
 let currentView: ExplorerView = "overview";
 let extensionUri: vscode.Uri;
@@ -73,7 +86,9 @@ let explorerProgress: ExplorerProgress | undefined;
 const disposables: vscode.Disposable[] = [];
 let treeProvider: ExplorerTreeProvider;
 let sourceDocumentSequence = 0;
+let lastTimelineEditor: vscode.TextEditor | undefined;
 const embeddedSourceDocuments = new Map<string, string>();
+const embeddedSourceOwners = new Map<string, string>();
 
 class EmbeddedSourceProvider implements vscode.TextDocumentContentProvider {
   provideTextDocumentContent(uri: vscode.Uri): string {
@@ -86,10 +101,17 @@ class EmbeddedSourceProvider implements vscode.TextDocumentContentProvider {
 }
 
 export function activate(context: vscode.ExtensionContext): void {
+  storagePath = context.storageUri?.fsPath;
+  globalStoragePath = context.globalStorageUri.fsPath;
   extensionUri = context.extensionUri;
   extensionVersion = context.extension.packageJSON.version ?? extensionVersion;
+  const rememberSourceEditor = (editor: vscode.TextEditor | undefined): void => {
+    if (editor && isTimelineSource(editor.document.languageId, editor.document.uri.path)) lastTimelineEditor = editor;
+  };
+  rememberSourceEditor(vscode.window.activeTextEditor);
   treeProvider = new ExplorerTreeProvider(() => analysis);
   context.subscriptions.push(
+    vscode.window.onDidChangeActiveTextEditor(rememberSourceEditor),
     vscode.window.registerTreeDataProvider("businessCentralExplorer.explorer", treeProvider),
     vscode.workspace.registerTextDocumentContentProvider(
       "business-central-explorer-source",
@@ -98,6 +120,7 @@ export function activate(context: vscode.ExtensionContext): void {
     vscode.workspace.onDidCloseTextDocument((document) => {
       if (document.uri.scheme === "business-central-explorer-source") {
         embeddedSourceDocuments.delete(document.uri.toString());
+        embeddedSourceOwners.delete(document.uri.toString());
       }
     }),
   );
@@ -112,6 +135,8 @@ export function activate(context: vscode.ExtensionContext): void {
   context.subscriptions.push(
     vscode.commands.registerCommand("businessCentralExplorer.open", () => openExplorer("overview")),
     vscode.commands.registerCommand("businessCentralExplorer.refresh", () => refreshAnalysis()),
+    vscode.commands.registerCommand("businessCentralExplorer.eventTimeline", () => generateEventOutput("timeline")),
+    vscode.commands.registerCommand("businessCentralExplorer.eventDocumentation", () => generateEventOutput("documentation")),
   );
 
   const watcher = vscode.workspace.createFileSystemWatcher("**/*.al");
@@ -153,12 +178,130 @@ export function activate(context: vscode.ExtensionContext): void {
   }
 }
 
-export function deactivate(): void {
+export async function deactivate(): Promise<void> {
   if (refreshTimeout) {
     clearTimeout(refreshTimeout);
   }
   for (const disposable of disposables) {
     disposable.dispose();
+  }
+  await refreshInProgress;
+  await analysisIndex?.close();
+  await workspaceIndex?.close();
+  await packageCache?.close();
+}
+
+async function generateEventOutput(output: "timeline" | "documentation"): Promise<void> {
+  const activeEditor = vscode.window.activeTextEditor;
+  const editor = activeEditor && isTimelineSource(activeEditor.document.languageId, activeEditor.document.uri.path)
+    ? activeEditor : lastTimelineEditor;
+  if (!editor || editor.document.isClosed) {
+    void vscode.window.showWarningMessage("Select an AL or .dal source editor before generating event documentation or a timeline.");
+    return;
+  }
+  const location = editor.selection.active;
+  const virtualSource = editor.document.uri.scheme !== "file";
+  const sourcePath = virtualSource ? editor.document.uri.toString() : editor.document.uri.fsPath;
+  const sourceContent = editor.document.getText();
+  const sourceObjectKey = embeddedSourceOwners.get(editor.document.uri.toString());
+  const buffers = vscode.workspace.textDocuments
+    .filter((document) => isTimelineSource(document.languageId, document.uri.path) && document.uri.scheme === "file")
+    .map((document) => ({ path: document.uri.fsPath, content: document.getText() }));
+  try {
+    await refreshAnalysis();
+    if (!analysis?.objects.length) throw new Error("No readable AL objects are available. Resolve the analysis diagnostics first.");
+    let objects = [...analysis.objects];
+    for (const buffer of buffers) {
+      const owner = objects.find((object) => normalizePath(object.sourcePath) === normalizePath(buffer.path));
+      const metadata = owner
+        ? analysis.packages.find((item) => item.name === owner.packageName && !item.path.toLowerCase().endsWith(".app"))
+        : analysis.packages.find((item) => !item.path.toLowerCase().endsWith(".app") &&
+            normalizePath(buffer.path).startsWith(normalizePath(path.dirname(item.path)) + path.sep));
+      if (!metadata) continue;
+      objects = objects.filter((object) => normalizePath(object.sourcePath) !== normalizePath(buffer.path));
+      objects.push(...parseAlFile({
+        path: buffer.path, content: buffer.content, sourceType: "workspace", packageName: metadata.name,
+      }, metadata));
+    }
+    if (virtualSource || !objects.some((object) => normalizePath(object.sourcePath) === normalizePath(sourcePath))) {
+      objects = bindTimelineSource(objects, sourcePath, sourceContent, sourceObjectKey);
+    }
+    const timeline = createEventTimeline(objects, sourcePath, location.line + 1, location.character);
+    if (output === "documentation") {
+      const document = await vscode.workspace.openTextDocument({
+        language: "markdown", content: createEventTimelineMarkdown(timeline),
+      });
+      await vscode.window.showTextDocument(document, {
+        viewColumn: vscode.ViewColumn.Beside, preview: false,
+      });
+      return;
+    }
+    const panel = vscode.window.createWebviewPanel(
+      "businessCentralExplorer.eventTimeline",
+      `Event Timeline: ${timeline.object.name}`,
+      vscode.ViewColumn.Beside,
+      { enableScripts: true, localResourceRoots: [] },
+    );
+    panel.webview.html = createEventTimelineHtml(timeline);
+    const subscription = panel.webview.onDidReceiveMessage(async (message: unknown) => {
+      if (!message || typeof message !== "object" ||
+          !("type" in message) || message.type !== "openTimelineCallSite") return;
+      if (!("index" in message) || typeof message.index !== "number" ||
+          !Number.isSafeInteger(message.index) || message.index < 0 || message.index >= timeline.entries.length) return;
+      const entry = timeline.entries[message.index];
+      const caller = entry.callSite ?? entry.object;
+      try {
+        const virtualSource = !path.isAbsolute(caller.sourcePath) && /^[a-z][a-z0-9+.-]*:/i.test(caller.sourcePath);
+        if (caller.sourceType === "package" || virtualSource) {
+          await openEmbeddedSource(caller, entry.line);
+        } else {
+          const sourceDocument = await vscode.workspace.openTextDocument(vscode.Uri.file(caller.sourcePath));
+          await revealSourceLine(sourceDocument, entry.line - 1);
+        }
+      } catch (error) {
+        void vscode.window.showErrorMessage(`Could not open the event calling point: ${errorMessage(error)}`);
+      }
+    });
+    panel.onDidDispose(() => subscription.dispose());
+    disposables.push(panel);
+  } catch (error) {
+    void vscode.window.showErrorMessage(`Could not generate event ${output}: ${errorMessage(error)}`);
+  }
+}
+
+async function revealSourceLine(document: vscode.TextDocument, line: number): Promise<void> {
+  const editor = await vscode.window.showTextDocument(document, {
+    viewColumn: vscode.ViewColumn.One,
+    preview: false,
+  });
+  const position = new vscode.Position(Math.min(Math.max(0, line), document.lineCount - 1), 0);
+  editor.selection = new vscode.Selection(position, position);
+  editor.revealRange(new vscode.Range(position, position), vscode.TextEditorRevealType.InCenter);
+}
+
+async function openEmbeddedSource(sourceObject: ObjectInfo, line: number): Promise<void> {
+  if (!sourceObject.sourceText) throw new Error("The requested dependency AL source is not available.");
+  const archiveEntry = sourceObject.sourcePath.split("!/").pop() ?? "";
+  const fileName = path.posix.basename(archiveEntry.replace(/\\/g, "/")) || `${sourceObject.name}.al`;
+  const extension = path.extname(fileName).toLowerCase();
+  const safeExtension = extension === ".dal" ? ".dal" : ".al";
+  const safeName = extension === ".al" || extension === ".dal"
+    ? fileName
+    : `${path.basename(fileName, extension) || "source"}${safeExtension}`;
+  const uri = vscode.Uri.from({
+    scheme: "business-central-explorer-source",
+    path: `/${++sourceDocumentSequence}/${safeName}`,
+  });
+  embeddedSourceDocuments.set(uri.toString(), sourceObject.sourceText);
+  embeddedSourceOwners.set(uri.toString(), sourceObject.key);
+  try {
+    const document = await vscode.workspace.openTextDocument(uri);
+    await vscode.languages.setTextDocumentLanguage(document, "al");
+    await revealSourceLine(document, line - sourceObject.line);
+  } catch (error) {
+    embeddedSourceDocuments.delete(uri.toString());
+    embeddedSourceOwners.delete(uri.toString());
+    throw error;
   }
 }
 
@@ -189,6 +332,7 @@ async function openExplorer(view: ExplorerView): Promise<void> {
     });
     panelToInitialize = currentPanel;
     currentPanel.webview.onDidReceiveMessage(async (message: unknown) => {
+      const requestingPanel = currentPanel;
       if (isReadyMessage(message)) {
         void currentPanel?.webview.postMessage({
           type: "progress",
@@ -200,6 +344,28 @@ async function openExplorer(view: ExplorerView): Promise<void> {
         currentView = message.view;
         return;
       }
+      if (isIndexRequest(message)) {
+        try {
+          if (refreshInProgress) await refreshInProgress;
+          if (!analysisIndex) throw new Error("The analysis index is not available.");
+          const result = message.kind === "relationships"
+            ? await analysisIndex.relationships(message.mode)
+            : await analysisIndex.usages({
+                symbolKey: message.symbolKey,
+                member: message.member,
+                query: message.query,
+                limit: message.limit,
+              });
+          if (currentPanel === requestingPanel) {
+            void requestingPanel?.webview.postMessage({ type: "indexResult", id: message.id, generation: message.generation, result });
+          }
+        } catch (error) {
+          if (currentPanel === requestingPanel) {
+            void requestingPanel?.webview.postMessage({ type: "indexResult", id: message.id, generation: message.generation, error: errorMessage(error) });
+          }
+        }
+        return;
+      }
       if (isOpenSourceDocumentMessage(message)) {
         const sourceObject = analysis?.objects.find((object) => object.key === message.objectKey);
         if (!sourceObject?.sourceText) {
@@ -208,31 +374,9 @@ async function openExplorer(view: ExplorerView): Promise<void> {
           );
           return;
         }
-        const archiveEntry = sourceObject.sourcePath.split("!/").pop() ?? "";
-        const fileName = path.posix.basename(archiveEntry.replace(/\\/g, "/")) || `${sourceObject.name}.al`;
-        const extension = path.extname(fileName).toLowerCase();
-        const safeExtension = extension === ".dal" ? ".dal" : ".al";
-        const safeName = extension === ".al" || extension === ".dal"
-          ? fileName
-          : `${path.basename(fileName, extension) || "source"}${safeExtension}`;
-        const uri = vscode.Uri.from({
-          scheme: "business-central-explorer-source",
-          path: `/${++sourceDocumentSequence}/${safeName}`,
-        });
-        embeddedSourceDocuments.set(uri.toString(), sourceObject.sourceText);
         try {
-          const document = await vscode.workspace.openTextDocument(uri);
-          await vscode.languages.setTextDocumentLanguage(document, "al");
-          const editor = await vscode.window.showTextDocument(document, {
-            viewColumn: vscode.ViewColumn.One,
-            preview: false,
-          });
-          const line = Math.min(Math.max(0, message.line - 1), document.lineCount - 1);
-          const position = new vscode.Position(line, 0);
-          editor.selection = new vscode.Selection(position, position);
-          editor.revealRange(new vscode.Range(position, position), vscode.TextEditorRevealType.InCenter);
+          await openEmbeddedSource(sourceObject, message.line);
         } catch (error) {
-          embeddedSourceDocuments.delete(uri.toString());
           void vscode.window.showWarningMessage(
             `Could not open the embedded AL source: ${errorMessage(error)}`,
           );
@@ -244,7 +388,20 @@ async function openExplorer(view: ExplorerView): Promise<void> {
           kind: message.scopeKind,
           name: message.scopeName,
         };
-        const markdown = createDocumentationMarkdown(analysis!, new Date().toISOString(), scope);
+        let markdown: string;
+        try {
+          if (refreshInProgress) await refreshInProgress;
+          if (!analysisIndex || !analysis) throw new Error("The analysis index is not available.");
+          const indexScope = { name: scope.name, sourceType: scope.kind === "project" ? "workspace" : "package" };
+          const [relationships, usages] = await Promise.all([
+            analysisIndex.relationships("all", indexScope),
+            analysisIndex.usages({ scope: indexScope }),
+          ]);
+          markdown = createDocumentationMarkdown({ ...analysis, relationships, usages }, new Date().toISOString(), scope);
+        } catch (error) {
+          void vscode.window.showErrorMessage(`Could not generate the reference: ${errorMessage(error)}`);
+          return;
+        }
         if (message.type === "generateDocumentation") {
           void currentPanel?.webview.postMessage({
             type: "documentationGenerated",
@@ -285,14 +442,7 @@ async function openExplorer(view: ExplorerView): Promise<void> {
       }
       try {
         const document = await vscode.workspace.openTextDocument(vscode.Uri.file(message.path));
-        const editor = await vscode.window.showTextDocument(document, {
-          viewColumn: vscode.ViewColumn.One,
-          preview: false,
-        });
-        const line = Math.min(Math.max(0, message.line - 1), document.lineCount - 1);
-        const position = new vscode.Position(line, 0);
-        editor.selection = new vscode.Selection(position, position);
-        editor.revealRange(new vscode.Range(position, position), vscode.TextEditorRevealType.InCenter);
+        await revealSourceLine(document, message.line - 1);
       } catch (error) {
         void vscode.window.showWarningMessage(
           `Could not open the AL source location: ${errorMessage(error)}`,
@@ -331,6 +481,7 @@ async function refreshAnalysis(): Promise<void> {
         await doRefreshAnalysis();
       } catch (error) {
         const message = `Could not scan the current workspace: ${errorMessage(error)}`;
+        indexCounts = { relationships: 0, usages: 0 };
         analysis = {
           objects: [],
           relationships: [],
@@ -358,6 +509,7 @@ async function refreshAnalysis(): Promise<void> {
 async function doRefreshAnalysis(): Promise<void> {
   const folders = vscode.workspace.workspaceFolders ?? [];
   if (!folders.length) {
+    indexCounts = { relationships: 0, usages: 0 };
     analysis = {
       objects: [],
       relationships: [],
@@ -468,12 +620,38 @@ async function doRefreshAnalysis(): Promise<void> {
     total: Math.max(1, packagePaths.length),
   });
   try {
-    analysis = await analyzeFiles(
-      sourceInputs,
-      packagePaths,
-      workspaces,
-      (progress) => setProgress(progress),
-    );
+    if (!storagePath) throw new Error("Workspace-local storage is not available.");
+    if (!workspaceIndex || !packageCache) {
+      await fs.mkdir(storagePath, { recursive: true });
+      await fs.mkdir(globalStoragePath, { recursive: true });
+      workspaceIndex ??= await AnalysisIndex.open(path.join(storagePath, "analysis.sqlite"));
+      packageCache ??= await GlobalPackageCache.open(path.join(globalStoragePath, "packages.sqlite"), extensionVersion);
+    }
+    const nextIndex = new SharedAnalysisIndex(workspaceIndex, path.join(globalStoragePath, "package-indexes"), extensionVersion);
+    await nextIndex.begin();
+    let nextAnalysis: Analysis;
+    try {
+      nextAnalysis = await analyzeFiles(
+        sourceInputs,
+        packagePaths,
+        workspaces,
+        (progress) => setProgress(progress),
+        nextIndex,
+        packageCache,
+      );
+      await nextIndex.commit();
+    } catch (error) {
+      try {
+        await nextIndex.rollback();
+      } finally {
+        await nextIndex.close();
+      }
+      throw error;
+    }
+    indexCounts = await nextIndex.counts();
+    await analysisIndex?.close();
+    analysisIndex = nextIndex;
+    analysis = nextAnalysis;
     analysis.diagnostics.unshift(...diagnostics);
     if (sourceInputs.length === 0) {
       analysis.diagnostics.unshift({
@@ -482,6 +660,9 @@ async function doRefreshAnalysis(): Promise<void> {
       });
     }
   } catch (error) {
+    indexCounts = { relationships: 0, usages: 0 };
+    await analysisIndex?.close();
+    analysisIndex = undefined;
     analysis = {
       objects: [],
       relationships: [],
@@ -539,6 +720,7 @@ function setPanelHtml(snapshot: Analysis, progress?: ExplorerProgress): void {
       currentView,
       progress,
       extensionVersion,
+      indexCounts,
     );
   }
 }
@@ -574,13 +756,13 @@ function viewCount(snapshot: Analysis, view: ExplorerView): number {
     case "overview":
       return snapshot.objects.length;
     case "relationships":
-      return snapshot.relationships.length;
+      return indexCounts.relationships;
     case "galaxy":
       return snapshot.objects.length;
     case "tables":
       return snapshot.objects.filter((item) => item.kind === "table" || item.kind === "tableextension").length;
     case "whereUsed":
-      return snapshot.usages.length;
+      return indexCounts.usages;
     case "pages":
       return snapshot.objects.filter((item) => item.kind === "page" || item.kind === "pageextension").length;
     case "reports":
@@ -590,6 +772,24 @@ function viewCount(snapshot: Analysis, view: ExplorerView): number {
     case "documentation":
       return snapshot.objects.length;
   }
+}
+
+type IndexRequest =
+  | { type: "queryIndex"; id: number; generation: string; kind: "relationships"; mode: "all" | "table" | "extends" | "associated" }
+  | { type: "queryIndex"; id: number; generation: string; kind: "usages"; symbolKey?: string; member?: string; query?: string; limit?: number };
+
+function isIndexRequest(value: unknown): value is IndexRequest {
+  if (!value || typeof value !== "object") return false;
+  const message = value as Record<string, unknown>;
+  if (message.type !== "queryIndex" || !Number.isSafeInteger(message.id) || typeof message.generation !== "string") return false;
+  if (message.kind === "relationships") {
+    return ["all", "table", "extends", "associated"].includes(String(message.mode));
+  }
+  return message.kind === "usages" &&
+    (message.symbolKey === undefined || typeof message.symbolKey === "string") &&
+    (message.member === undefined || typeof message.member === "string") &&
+    (message.query === undefined || typeof message.query === "string") &&
+    (message.limit === undefined || (Number.isSafeInteger(message.limit) && Number(message.limit) > 0 && Number(message.limit) <= 500));
 }
 
 function rootForPath(
@@ -684,7 +884,7 @@ function isSetViewMessage(value: unknown): value is { type: "setView"; view: Exp
   const message = value as Record<string, unknown>;
   return (
     message.type === "setView" &&
-    viewCommands.some((item) => item.view === message.view)
+    (message.view === "whereUsed" || viewCommands.some((item) => item.view === message.view))
   );
 }
 
