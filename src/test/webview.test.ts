@@ -156,7 +156,7 @@ test("renders branded, CSP-protected HTML with a safely embedded analysis payloa
   assert.match(html, /restorePreviousView\(detailsReturnView\)/);
   assert.match(html, /fieldLabel\.textContent = relationFields\.join\(", "\)/);
   assert.match(html, /fieldLabel\.setAttribute\("aria-label", "Related field: "/);
-  assert.match(html, /associatedTableObjects\(object\)/);
+  assert.match(html, /associatedTableObjects\(object, outgoing, tableCache\)/);
   assert.match(html, /Filter by associated table/);
   assert.match(html, /Filter by containing object/);
   assert.match(html, /Filter by integration event source object type/);
@@ -174,7 +174,7 @@ test("renders branded, CSP-protected HTML with a safely embedded analysis payloa
   assert.match(integrationEventRenderer, /const populateObjectOptions = \(preserveSelection\) =>/);
   assert.match(integrationEventRenderer, /object\.kind === typeSelect\.value/);
   assert.match(integrationEventRenderer, /typeSelect\.addEventListener\("change", \(\) => \{/);
-  assert.match(integrationEventRenderer, /populateObjectOptions\(true\);\s*redraw\(\);/);
+  assert.match(integrationEventRenderer, /populateObjectOptions\(true\);\s*resetPage\(\);/);
   assert.match(integrationEventRenderer, /objectSelect\.replaceChildren\(\)/);
   assert.match(integrationEventRenderer, /addEventFilter\("Search events", search\)/);
   assert.match(integrationEventRenderer, /addEventFilter\("Source object type", typeSelect\)/);

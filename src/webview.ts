@@ -26,6 +26,7 @@ export function createExplorerHtml(
   selectedView: ExplorerView,
   progress?: ExplorerProgress,
   extensionVersion = "unknown",
+  indexCounts = { relationships: analysis.relationships.length, usages: analysis.usages.length },
 ): string {
   const nonce = createNonce();
   const webviewAnalysis = {
@@ -250,11 +251,23 @@ export function createExplorerHtml(
     const initialView = ${JSON.stringify(selectedView)};
     const initialProgress = ${JSON.stringify(progress ?? null)};
     const extensionVersion = ${JSON.stringify(extensionVersion)};
+    const indexCounts = ${JSON.stringify(indexCounts)};
+    const indexGeneration = ${JSON.stringify(nonce)};
     const projectNames = ${JSON.stringify(projectNames)};
     const packageNames = ${JSON.stringify(packageNames)};
     const initialDocumentationScope = ${JSON.stringify(initialDocumentationScope ?? null)};
     const documentationMarkdown = "";
     const vscode = acquireVsCodeApi();
+    let nextIndexRequest = 0;
+    const indexRequests = new Map();
+    const relationshipCache = new Map();
+    function queryIndex(options) {
+      return new Promise((resolve, reject) => {
+        const id = ++nextIndexRequest;
+        indexRequests.set(id, { resolve, reject });
+        vscode.postMessage({ type: "queryIndex", id, generation: indexGeneration, ...options });
+      });
+    }
     const viewItems = [
       ["overview", "Overview", "◆"],
       ["relationships", "Relationships", "↗"],
@@ -283,6 +296,7 @@ export function createExplorerHtml(
       unknown: "Other",
     };
     const objectsByKey = new Map(analysis.objects.map((item) => [item.key, item]));
+    let renderRevision = 0;
     let activeView = initialView;
     let whereUsedObjectKey;
     let whereUsedMember;
@@ -348,6 +362,7 @@ export function createExplorerHtml(
         selectedObjectKey,
         detailsReturnView,
         whereUsedReturnView,
+        relationships: analysis.relationships,
       });
     }
     function restorePreviousView(fallbackView) {
@@ -362,6 +377,7 @@ export function createExplorerHtml(
       selectedObjectKey = previous.selectedObjectKey;
       detailsReturnView = previous.detailsReturnView;
       whereUsedReturnView = previous.whereUsedReturnView;
+      analysis.relationships = previous.relationships;
       main.replaceChildren(previous.content);
       renderNavigation();
       vscode.postMessage({ type: "setView", view: activeView });
@@ -491,7 +507,7 @@ export function createExplorerHtml(
       const cards = [
         ["AL objects", analysis.objects.length],
         ["Dependency packages", analysis.packages.filter((item) => item.path.toLowerCase().endsWith(".app")).length],
-        ["Relationships", analysis.relationships.length],
+        ["Relationships", indexCounts.relationships],
         ["Integration events", analysis.objects.reduce((sum, item) => sum + item.integrationEvents.length, 0)]
       ];
       const cardGrid = node("div", "cards");
@@ -1356,16 +1372,26 @@ export function createExplorerHtml(
       }
       return panel;
     }
-    function drawUsages(host, query, symbolKey, member) {
+    let usageRequest = 0;
+    async function drawUsages(host, query, symbolKey, member) {
+      const request = ++usageRequest;
       host.replaceChildren();
-      const matches = analysis.usages.map((usage) => ({
+      host.append(node("p", "muted", "Searching the index…"));
+      let usages;
+      try {
+        usages = await queryIndex({ kind: "usages", query, symbolKey, member, limit: 500 });
+      } catch (error) {
+        if (request === usageRequest) host.replaceChildren(node("p", "diagnostic error", "Could not search the index: " + error.message));
+        return;
+      }
+      if (request !== usageRequest) return;
+      host.replaceChildren();
+      const matches = usages.map((usage) => ({
         usage,
         symbol: objectsByKey.get(usage.symbolKey),
         object: objectsByKey.get(usage.objectKey)
       })).filter((item) => item.symbol && item.object)
-        .filter(({ usage }) => (!symbolKey || usage.symbolKey === symbolKey) && (!member || sameFieldName(usage.member, member)))
-        .filter(({ usage, symbol, object }) => [symbol.name, symbol.id, usage.member, object.name, object.id, object.packageName, usage.line, usage.excerpt].join(" ").toLowerCase().includes(query))
-        .slice(0, 500);
+        .filter(({ usage }) => (!symbolKey || usage.symbolKey === symbolKey) && (!member || sameFieldName(usage.member, member)));
       if (!matches.length) {
         appendEmpty(host, analysis.objects.length ? "No indexed references match this search." : "No AL objects are available to search.");
         return;
@@ -1404,36 +1430,69 @@ export function createExplorerHtml(
       tableScroll.append(table);
       host.append(tableScroll);
     }
-    function associatedTableObjects(object) {
+    function associatedTableObjects(object, outgoing, tableCache) {
+      if (tableCache.has(object.key)) return tableCache.get(object.key);
       const found = new Map();
       const pending = [object.key];
       const visited = new Set();
-      while (pending.length) {
-        const currentKey = pending.shift();
+      for (let cursor = 0; cursor < pending.length; cursor++) {
+        const currentKey = pending[cursor];
         if (visited.has(currentKey)) continue;
         visited.add(currentKey);
         const current = objectsByKey.get(currentKey);
         if (current?.kind === "table") found.set(current.key, current);
-        for (const relation of analysis.relationships) {
-          if (relation.sourceKey !== currentKey || relation.type.startsWith("TableRelation · ")) continue;
+        for (const relation of outgoing.get(currentKey) ?? []) {
           const target = objectsByKey.get(relation.targetKey);
           if (!target) continue;
           if (target.kind === "table") found.set(target.key, target);
           else if (["tableextension", "page", "pageextension"].includes(target.kind)) pending.push(target.key);
         }
       }
-      return [...found.values()];
+      const tables = [...found.values()];
+      tableCache.set(object.key, tables);
+      return tables;
     }
-    function renderIntegrationEvents() {
+    async function renderIntegrationEvents() {
+      const revision = renderRevision;
       renderHeading("Event contract catalog", "Integration Events", "Investigate integration-event publishers and their exposed event procedures across the current extension and dependency symbols.");
-      const events = analysis.objects.flatMap((object) => object.integrationEvents.map((name) => ({
-        eventKey: object.key + "::" + name,
-        object,
-        name,
-        detail: object.integrationEventDetails?.find((event) => event.name === name),
-        tables: associatedTableObjects(object),
-      })))
-        .sort((a, b) => a.object.packageName.localeCompare(b.object.packageName) || a.object.name.localeCompare(b.object.name) || a.name.localeCompare(b.name));
+      const preparing = node("p", "muted", "Preparing event catalog…");
+      main.append(preparing);
+      const outgoing = new Map();
+      const tableCache = new Map();
+      for (const relation of analysis.relationships) {
+        if (relation.type.startsWith("TableRelation · ")) continue;
+        if (!outgoing.has(relation.sourceKey)) outgoing.set(relation.sourceKey, []);
+        outgoing.get(relation.sourceKey).push(relation);
+      }
+      const events = [];
+      for (let index = 0; index < analysis.objects.length; index++) {
+        if (index % 100 === 0) {
+          await new Promise((resolve) => setTimeout(resolve, 0));
+          if (revision !== renderRevision || activeView !== "integrationEvents") return;
+        }
+        const object = analysis.objects[index];
+        if (!object.integrationEvents.length) continue;
+        const tables = associatedTableObjects(object, outgoing, tableCache);
+        const details = new Map((object.integrationEventDetails ?? []).map((event) => [event.name, event]));
+        for (const name of object.integrationEvents) {
+          const detail = details.get(name);
+          events.push({
+            eventKey: object.key + "::" + name, object, name, detail, tables,
+            searchText: [
+              name, object.name, object.id, object.kind, object.packageName,
+              ...(detail?.parameters.flatMap((parameter) => [parameter.name, parameter.type]) ?? []),
+              ...(detail?.attributeArguments ?? []),
+              ...tables.flatMap((table) => [table.name, table.id]),
+            ].join(" ").toLowerCase(),
+          });
+          if (events.length % 250 === 0) {
+            await new Promise((resolve) => setTimeout(resolve, 0));
+            if (revision !== renderRevision || activeView !== "integrationEvents") return;
+          }
+        }
+      }
+      events.sort((a, b) => a.object.packageName.localeCompare(b.object.packageName) || a.object.name.localeCompare(b.object.name) || a.name.localeCompare(b.name));
+      preparing.remove();
       const controls = node("div", "event-filters");
       const search = node("input", "search");
       search.type = "search";
@@ -1487,14 +1546,26 @@ export function createExplorerHtml(
         tableSelect.append(option);
       }
       const host = node("div");
-      const redraw = () => drawEvents(host, events, search.value.trim().toLowerCase(), typeSelect.value, objectSelect.value, tableSelect.value);
-      search.addEventListener("input", redraw);
+      let page = 0;
+      let searchTimeout;
+      const redraw = () => {
+        if (!main.contains(host) || activeView !== "integrationEvents") return;
+        drawEvents(host, events, search.value.trim().toLowerCase(), typeSelect.value, objectSelect.value, tableSelect.value, page, (nextPage) => {
+          page = nextPage;
+          redraw();
+        });
+      };
+      const resetPage = () => { page = 0; redraw(); };
+      search.addEventListener("input", () => {
+        clearTimeout(searchTimeout);
+        searchTimeout = setTimeout(resetPage, 150);
+      });
       typeSelect.addEventListener("change", () => {
         populateObjectOptions(true);
-        redraw();
+        resetPage();
       });
-      objectSelect.addEventListener("change", redraw);
-      tableSelect.addEventListener("change", redraw);
+      objectSelect.addEventListener("change", resetPage);
+      tableSelect.addEventListener("change", resetPage);
       const addEventFilter = (label, control) => {
         const field = node("label", "event-filter");
         field.append(node("span", "event-filter-label", label), control);
@@ -1505,27 +1576,32 @@ export function createExplorerHtml(
       addEventFilter("Source object", objectSelect);
       addEventFilter("Associated table", tableSelect);
       main.append(controls, host);
-      drawEvents(host, events, "", "", "", "");
+      redraw();
     }
-    function drawEvents(host, events, query, objectType, objectKey, tableKey) {
+    function drawEvents(host, events, query, objectType, objectKey, tableKey, page = 0, onPage = () => {}) {
       host.replaceChildren();
-      const matches = events.filter(({ object, name, detail, tables }) =>
+      const matches = events.filter(({ object, tables, searchText }) =>
         (!objectType || object.kind === objectType) &&
         (!objectKey || object.key === objectKey) &&
         (!tableKey || tables.some((table) => table.key === tableKey)) &&
-        [
-          name, object.name, object.id, object.kind, object.packageName,
-          ...(detail?.parameters.flatMap((parameter) => [parameter.name, parameter.type]) ?? []),
-          ...(detail?.attributeArguments ?? []),
-          ...tables.flatMap((table) => [table.name, table.id]),
-        ].join(" ").toLowerCase().includes(query),
+        searchText.includes(query),
       );
       if (!matches.length) {
         appendEmpty(host, analysis.objects.length ? "No integration events match this search." : "No AL sources or event symbols were found.");
         return;
       }
       host.append(node("p", "muted", matches.length + " integration event" + (matches.length === 1 ? "" : "s")));
-      for (const { eventKey, object, name, detail, tables } of matches) {
+      const pageSize = 25;
+      const currentPage = Math.min(page, Math.floor((matches.length - 1) / pageSize));
+      const start = currentPage * pageSize;
+      const pagination = node("div", "toolbar");
+      const previous = makeButton("Previous events", "open-button", () => onPage(currentPage - 1));
+      previous.disabled = currentPage === 0;
+      const next = makeButton("Next events", "open-button", () => onPage(currentPage + 1));
+      next.disabled = start + pageSize >= matches.length;
+      pagination.append(previous, node("span", "muted", "Showing " + (start + 1) + "–" + Math.min(start + pageSize, matches.length)), next);
+      host.append(pagination);
+      for (const { eventKey, object, name, detail, tables } of matches.slice(start, start + pageSize)) {
         const eventLine = detail?.line ?? object.integrationEventLines[name] ?? object.line;
         const card = node("section", "panel");
         card.dataset.eventKey = eventKey;
@@ -1598,7 +1674,20 @@ export function createExplorerHtml(
           }
           card.append(tableList);
         }
-        const references = analysis.usages.filter((usage) => usage.symbolKey === object.key && usage.member === name);
+        const referenceDetails = node("details", "event-contract");
+        referenceDetails.append(node("summary", "", "Load call sites and subscribers"));
+        const referenceHost = node("div");
+        referenceDetails.append(referenceHost);
+        card.append(referenceDetails);
+        let referencesRequested = false;
+        referenceDetails.addEventListener("toggle", () => {
+        if (!referenceDetails.open || referencesRequested) return;
+        referencesRequested = true;
+        referenceHost.replaceChildren(node("p", "muted", "Loading indexed references…"));
+        queryIndex({ kind: "usages", symbolKey: object.key, member: name, limit: 500 }).then((matches) => {
+        referenceHost.replaceChildren();
+        if (matches.length === 500) referenceHost.append(node("p", "muted", "Showing first 500 indexed references. Use Where Used to narrow the search."));
+        const references = matches.filter((usage) => usage.member === name);
         const triggerSites = references.filter((usage) => !/\\bEventSubscriber\\s*\\(/i.test(usage.excerpt));
         const subscribers = references.filter((usage) => /\\bEventSubscriber\\s*\\(/i.test(usage.excerpt));
         const triggerSection = node("section", "event-contract");
@@ -1621,7 +1710,7 @@ export function createExplorerHtml(
         } else {
           triggerSection.append(node("p", "muted", "No indexed trigger call sites were found in available source."));
         }
-        card.append(triggerSection);
+        referenceHost.append(triggerSection);
         if (subscribers.length) {
           const subscriberSection = node("section", "event-contract");
           subscriberSection.append(node("h3", "", "Subscribers"));
@@ -1633,21 +1722,44 @@ export function createExplorerHtml(
             if (subscriber) reference.append(createSourceButton("View Subscriber", subscriber, usage.line));
             subscriberSection.append(reference);
           }
-          card.append(subscriberSection);
+          referenceHost.append(subscriberSection);
         }
+        }).catch((error) => {
+          referencesRequested = false;
+          referenceHost.replaceChildren(node("p", "diagnostic error", "Could not load event references: " + error.message + ". Close and expand to retry."));
+        });
+        });
         host.append(card);
       }
     }
     function render() {
+      renderRevision++;
       main.replaceChildren();
       renderNavigation();
+      const relationshipMode = activeView === "relationships" ? "table" : activeView === "galaxy" ? "extends" : activeView === "integrationEvents" ? "associated" : undefined;
+      if (relationshipMode && !relationshipCache.has(relationshipMode)) {
+        main.append(node("p", "muted", "Loading relationships…"));
+        queryIndex({ kind: "relationships", mode: relationshipMode }).then((relations) => {
+          relationshipCache.set(relationshipMode, relations);
+          if ((activeView === "relationships" && relationshipMode === "table") ||
+              (activeView === "galaxy" && relationshipMode === "extends") ||
+              (activeView === "integrationEvents" && relationshipMode === "associated")) render();
+        }).catch((error) => main.replaceChildren(node("p", "diagnostic error", "Could not load relationships: " + error.message)));
+        return;
+      }
+      analysis.relationships = relationshipMode ? relationshipCache.get(relationshipMode) : [];
       if (activeView === "relationships") renderRelationships();
       else if (activeView === "galaxy") renderGalaxyView();
       else if (activeView === "tables") renderTables();
       else if (activeView === "whereUsed") renderWhereUsed();
       else if (activeView === "pages") renderPages();
       else if (activeView === "reports") renderReports();
-      else if (activeView === "integrationEvents") renderIntegrationEvents();
+      else if (activeView === "integrationEvents") {
+        const revision = renderRevision;
+        renderIntegrationEvents().catch((error) => {
+          if (revision === renderRevision) main.replaceChildren(node("p", "diagnostic error", "Could not prepare the event catalog: " + error.message));
+        });
+      }
       else if (activeView === "documentation") renderDocumentation();
       else if (activeView === "objectDetails") renderObjectDetails();
       else renderOverview();
@@ -1717,6 +1829,16 @@ export function createExplorerHtml(
     }
     window.addEventListener("message", (event) => {
       const message = event.data;
+      if (message && message.type === "indexResult") {
+        if (message.generation !== indexGeneration) return;
+        const request = indexRequests.get(message.id);
+        if (request) {
+          indexRequests.delete(message.id);
+          if (message.error) request.reject(new Error(message.error));
+          else request.resolve(message.result);
+        }
+        return;
+      }
       if (message && message.type === "progress") {
         setProgress(message.progress);
         return;

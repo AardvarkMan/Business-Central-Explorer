@@ -78,6 +78,10 @@ export interface ObjectInfo {
   integrationEvents: string[];
   integrationEventLines: Record<string, number>;
   integrationEventDetails?: IntegrationEventInfo[];
+  externalBusinessEvents?: string[];
+  externalBusinessEventDetails?: IntegrationEventInfo[];
+  businessEvents?: string[];
+  businessEventDetails?: IntegrationEventInfo[];
   properties: Record<string, string>;
   sourceText: string;
 }
